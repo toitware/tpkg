@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
 
 	"github.com/toitlang/tpkg/pkg/tpkg"
@@ -262,6 +261,9 @@ func (m *manager) storeResult(desc *tpkg.Desc, doc *toitdoc) {
 	delete(m.loading, ident)
 }
 
+// renameFunc is os.Rename, overridable in tests to exercise the copy fallback.
+var renameFunc = os.Rename
+
 func moveDirectory(from, to string) (err error) {
 	if err := os.MkdirAll(filepath.Dir(to), 0755); err != nil {
 		return err
@@ -272,23 +274,50 @@ func moveDirectory(from, to string) (err error) {
 		}
 	}()
 
-	if err := os.Rename(from, to); err == nil {
+	if err := renameFunc(from, to); err == nil {
 		return nil
 	}
 
-	files, err := ioutil.ReadDir(from)
+	// A plain rename fails when 'from' and 'to' are on different file systems,
+	// which happens when the toitdoc cache is a mounted volume. Fall back to a
+	// recursive copy of the whole tree, then remove the source.
+	if err := copyRecursive(from, to); err != nil {
+		return err
+	}
+	return os.RemoveAll(from)
+}
+
+func copyRecursive(from, to string) error {
+	// Don't follow symbolic links. They come from the package, and could point
+	// to arbitrary files or to a parent directory.
+	info, err := os.Lstat(from)
 	if err != nil {
 		return err
 	}
-	for _, info := range files {
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(from)
 		if err != nil {
 			return err
 		}
-		newPath := strings.Replace(info.Name(), from, to, 1)
-		if info.IsDir() {
-			return os.MkdirAll(newPath, 0755)
-		} else {
-			return os.Rename(info.Name(), newPath)
+		return os.Symlink(target, to)
+	}
+	if !info.IsDir() {
+		data, err := ioutil.ReadFile(from)
+		if err != nil {
+			return err
+		}
+		return ioutil.WriteFile(to, data, info.Mode())
+	}
+	if err := os.MkdirAll(to, info.Mode()); err != nil {
+		return err
+	}
+	entries, err := ioutil.ReadDir(from)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := copyRecursive(filepath.Join(from, entry.Name()), filepath.Join(to, entry.Name())); err != nil {
+			return err
 		}
 	}
 	return nil
