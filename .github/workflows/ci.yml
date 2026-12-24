@@ -40,11 +40,11 @@ jobs:
           submodules: recursive
           fetch-depth: 0  # Fetch the whole history.
 
-      # Use Go 1.17
-      - name: Switch to Go 1.17
+      # Use Go 1.26 (required by the updated go-git)
+      - name: Switch to Go 1.26
         uses: actions/setup-go@v6
         with:
-          go-version: '^1.17.0'
+          go-version: '1.26'
 
       - name: Go dependencies
         run: |
