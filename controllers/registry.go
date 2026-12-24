@@ -6,11 +6,13 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -182,16 +184,40 @@ func buildPackageStructure(entries []*tpkg.Desc) ([]*Package, map[string]*Packag
 	return packages, packagesLookup
 }
 
-func (r *registry) RegisterPackage(ctx context.Context, url string, version string) error {
+// maxRegisterAttempts bounds how often RegisterPackage re-clones and retries
+// after a push was rejected because another registration advanced the branch
+// in the meantime.
+const maxRegisterAttempts = 5
 
+// afterRegistryCloneHook is only set in tests. It runs right after the
+// registry has been cloned, to simulate a concurrent registration.
+var afterRegistryCloneHook func()
+
+func (r *registry) RegisterPackage(ctx context.Context, url string, version string) error {
 	desc, err := tpkg.ScrapeDescriptionGit(ctx, url, version, tpkg.DisallowLocalDeps, false, r.ui)
 	if err != nil {
 		return err
 	}
 
+	for attempt := 0; ; attempt++ {
+		retry, err := r.registerOnce(ctx, desc, url, version)
+		if err == nil || !retry || attempt >= maxRegisterAttempts-1 {
+			return err
+		}
+		// Another registration pushed to the branch between our clone and our
+		// push. Clone again (picking up the other commit) and retry.
+		r.logger.Info("retrying registration after a conflicting push",
+			zap.String("url", url), zap.String("version", version), zap.Error(err))
+	}
+}
+
+// registerOnce performs a single clone/commit/push cycle. It returns retry=true
+// when the push was rejected because the remote branch had moved on, in which
+// case the caller should try again from a fresh clone.
+func (r *registry) registerOnce(ctx context.Context, desc *tpkg.Desc, url string, version string) (retry bool, err error) {
 	dir, err := ioutil.TempDir("", "tmp")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.RemoveAll(dir)
 
@@ -207,37 +233,41 @@ func (r *registry) RegisterPackage(ctx context.Context, url string, version stri
 		Auth:          r.authMethod,
 	})
 	if err != nil {
-		return err
+		return false, err
+	}
+
+	if afterRegistryCloneHook != nil {
+		afterRegistryCloneHook()
 	}
 
 	path, err := filepath.Abs(filepath.Join(dir, desc.PackageDir(), tpkg.DescriptionFileName))
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if !r.remoteRegistryConfig.AllowRewrite {
 		if _, err := os.Stat(path); err == nil {
-			return status.Errorf(codes.AlreadyExists, "Package %s version %s already exists", url, version)
+			return false, status.Errorf(codes.AlreadyExists, "Package %s version %s already exists", url, version)
 		}
 	}
 
 	descPath, err := desc.WriteInDir(dir)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	relDescPath, err := filepath.Rel(dir, descPath)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	wt, err := repository.Worktree()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if err := wt.AddWithOptions(&git.AddOptions{Path: relDescPath}); err != nil {
-		return err
+		return false, err
 	}
 
 	if _, err := wt.Commit(fmt.Sprintf("Add %s version %s", url, version), &git.CommitOptions{
@@ -246,12 +276,25 @@ func (r *registry) RegisterPackage(ctx context.Context, url string, version stri
 			When: time.Now(),
 		},
 	}); err != nil {
-		return err
+		return false, err
 	}
 
 	if err := repository.Push(&git.PushOptions{Auth: r.authMethod}); err != nil {
-		return err
+		return isPushConflict(err), err
 	}
 
-	return nil
+	return false, nil
+}
+
+// isPushConflict reports whether a push failed because the remote branch had
+// advanced since we cloned it (a non-fast-forward update). Such a push can
+// succeed on a retry from a fresh clone.
+func isPushConflict(err error) bool {
+	if errors.Is(err, git.ErrNonFastForwardUpdate) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "non-fast-forward") ||
+		strings.Contains(msg, "failed to update ref") ||
+		strings.Contains(msg, "fetch first")
 }
