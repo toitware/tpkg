@@ -241,6 +241,8 @@ func (r *registry) RegisterPackage(ctx context.Context, url string, version stri
 	}
 
 	if _, err := wt.Commit(fmt.Sprintf("Add %s version %s", url, version), &git.CommitOptions{
+		// A rewrite can have the same content. That isn't an error.
+		AllowEmptyCommits: true,
 		Author: &object.Signature{
 			Name: "Toit package registry",
 			When: time.Now(),
