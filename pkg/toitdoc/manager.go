@@ -6,12 +6,14 @@ package toitdoc
 
 import (
 	"context"
+	"errors"
+	"io"
 	"io/ioutil"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/toitlang/tpkg/pkg/tpkg"
 	"github.com/toitware/tpkg/config"
@@ -131,7 +133,7 @@ func (l *loader) start(desc *tpkg.Desc, mgr *manager) (doc *toitdoc, err error) 
 		return &toitdoc{desc: desc, path: path}, nil
 	}
 
-	tmpDir, err := ioutil.TempDir("", "pkg-*")
+	tmpDir, err := createStagingDir(mgr.cfg.CachePath)
 	if err != nil {
 		return nil, err
 	}
@@ -262,33 +264,111 @@ func (m *manager) storeResult(desc *tpkg.Desc, doc *toitdoc) {
 	delete(m.loading, ident)
 }
 
-func moveDirectory(from, to string) (err error) {
-	if err := os.MkdirAll(filepath.Dir(to), 0755); err != nil {
+// createStagingDir creates a temporary working directory inside CachePath/.tmp
+// so the final os.Rename into CachePath stays on the same filesystem and is
+// atomic without triggering EXDEV or copying across volumes.
+func createStagingDir(cachePath string) (string, error) {
+	tmpRoot := filepath.Join(cachePath, ".tmp")
+	if err := os.MkdirAll(tmpRoot, 0755); err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(tmpRoot, "pkg-*")
+}
+
+// Test hooks for exercising the cross-filesystem fallback and error paths.
+var (
+	renameFunc        = os.Rename
+	copyRecursiveFunc = copyRecursive
+	removeAllFunc     = os.RemoveAll
+)
+
+func moveDirectory(from, to string) error {
+	parent := filepath.Dir(to)
+	if err := os.MkdirAll(parent, 0755); err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			os.RemoveAll(to)
-		}
-	}()
 
-	if err := os.Rename(from, to); err == nil {
+	if err := renameFunc(from, to); err == nil {
 		return nil
+	} else if !errors.Is(err, syscall.EXDEV) {
+		return err
 	}
 
-	files, err := ioutil.ReadDir(from)
+	// A plain rename fails with EXDEV when 'from' and 'to' are on different
+	// file systems, which happens when the toitdoc cache is a mounted volume.
+	// Copy into a sibling temporary directory in the destination parent and
+	// atomically rename it into place so 'to' is never partially populated.
+	tmpTo, err := os.MkdirTemp(parent, ".tmp-*")
 	if err != nil {
 		return err
 	}
-	for _, info := range files {
+	committed := false
+	defer func() {
+		if !committed {
+			os.RemoveAll(tmpTo)
+		}
+	}()
+
+	if err := copyRecursiveFunc(from, tmpTo); err != nil {
+		return err
+	}
+	if err := renameFunc(tmpTo, to); err != nil {
+		return err
+	}
+	committed = true
+
+	return removeAllFunc(from)
+}
+
+func copyFile(from, to string, mode os.FileMode) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(to, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode.Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func copyRecursive(from, to string) error {
+	// Don't follow symbolic links. They come from the package, and could point
+	// to arbitrary files or to a parent directory.
+	info, err := os.Lstat(from)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(from)
 		if err != nil {
 			return err
 		}
-		newPath := strings.Replace(info.Name(), from, to, 1)
-		if info.IsDir() {
-			return os.MkdirAll(newPath, 0755)
-		} else {
-			return os.Rename(info.Name(), newPath)
+		return os.Symlink(target, to)
+	}
+	if !info.IsDir() {
+		return copyFile(from, to, info.Mode())
+	}
+	dirMode := info.Mode().Perm() | 0700
+	if err := os.MkdirAll(to, dirMode); err != nil {
+		return err
+	}
+	if err := os.Chmod(to, dirMode); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := copyRecursive(filepath.Join(from, entry.Name()), filepath.Join(to, entry.Name())); err != nil {
+			return err
 		}
 	}
 	return nil
